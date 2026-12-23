@@ -1,0 +1,26 @@
+[package]
+name = "cloak"
+version = "0.3.0"
+edition = "2021"
+description = "Zero-secret local agent firewall, macOS Touch ID gate, and Keychain credential injection proxy for AI coding agents"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+dirs = "5.0"
+httparse = "1.9"
+rand = "0.8"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+tokio = { version = "1.43", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
+webpki-roots = "0.26"
+
+[build-dependencies]
+cc = "1.2"
