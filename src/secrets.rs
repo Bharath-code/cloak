@@ -193,6 +193,9 @@ impl SecretVault {
             if let Some(h) = cfg.secrets.get(&e.env_name).and_then(|p| p.header.as_ref()) {
                 e.headers = vec![h.to_ascii_lowercase()];
             }
+            if let Some(p) = cfg.secrets.get(&e.env_name).filter(|p| !p.allowed_hosts.is_empty()) {
+                e.allowed_hosts = p.allowed_hosts.clone();
+            }
             if let Some(wanted) = cfg.project_hosts.get(&e.env_name) {
                 for h in wanted.iter().filter(|h| !host_allowed(h, &e.allowed_hosts)) {
                     warnings.push(format!(
@@ -622,6 +625,14 @@ mod tests {
         assert_eq!(v.apply_policy(&cfg).len(), 2);
         assert!(v.entries[0].allowed_hosts.is_empty());
         assert_eq!(v.entries[0].headers, ["authorization"]);
+    }
+
+    #[test]
+    fn user_policy_hosts_replace_stored_hosts() {
+        let cfg: CloakConfig = toml::from_str("[secrets.GITHUB_TOKEN]\nallowed_hosts=[\"ghe.example.com\"]\n").unwrap();
+        let (mut v, _) = vault();
+        v.apply_policy(&cfg);
+        assert_eq!(v.entries[0].allowed_hosts, ["ghe.example.com"]);
     }
 
     #[test]

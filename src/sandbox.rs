@@ -38,12 +38,22 @@ const SEALED_HOME: &[&str] = &[
 /// Readable, but not writable: anything here would later run outside the sandbox.
 const WRITE_PROTECTED_HOME: &[&str] = &[
     "Library/LaunchAgents",
+    ".config/zsh",
+    ".config/fish",
+    ".config/git",
+    ".gitconfig",
+    ".claude/settings.json",
+    ".codex/config.toml",
+    ".codex/hooks.json",
     ".zshrc",
     ".zshenv",
     ".zprofile",
     ".zlogin",
+    ".zlogout",
     ".bashrc",
     ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
     ".profile",
 ];
 
@@ -59,6 +69,7 @@ const NO_ESCAPE: &str = r#"(deny job-creation)
 (deny lsopen)
 (deny mach-lookup (global-name "com.apple.nsurlsessiond"))
 (deny mach-priv-task-port)
+(deny file-ioctl (ioctl-command TIOCSTI))
 (deny process-info* (target others))
 (allow process-info* (target same-sandbox))
 "#;
@@ -77,8 +88,8 @@ pub fn shell_files_holding<'a>(secrets: impl Iterator<Item = &'a str>) -> Result
     let secrets: Vec<&str> = secrets.filter(|s| s.len() >= 8).collect();
     let home = dirs::home_dir().context("Could not locate home directory")?;
     let mut files: Vec<PathBuf> = WRITE_PROTECTED_HOME.iter().map(|r| home.join(r)).collect();
-    for dir in [".config/zsh", ".config/fish"] {
-        files.extend(fs::read_dir(home.join(dir)).into_iter().flatten().flatten().map(|e| e.path()));
+    for dir in files.clone() {
+        files.extend(fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()));
     }
     files.retain(|f| {
         fs::read(f).is_ok_and(|data| {
@@ -113,13 +124,13 @@ impl SeatbeltProfile {
         for p in both_names(&frozen)? {
             sb.push_str(&format!("(deny file-write* (subpath {}))\n", quote(&p)?));
         }
-        // Seatbelt matches the current path, so moving a parent folder would undo the seal.
+        // Seatbelt matches the current path, so moving or cloning a parent folder would undo the seal.
         let mut parents = BTreeSet::new();
         for p in both_names(&sealed)?.iter().chain(&both_names(&frozen)?) {
             parents.extend(p.ancestors().skip(1).map(Path::to_path_buf));
         }
         for p in parents {
-            sb.push_str(&format!("(deny file-write-unlink (literal {}))\n", quote(&p)?));
+            sb.push_str(&format!("(deny file-write-unlink file-clone (literal {}))\n", quote(&p)?));
         }
         sb.push_str(NO_ESCAPE);
 

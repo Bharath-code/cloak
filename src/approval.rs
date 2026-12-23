@@ -9,6 +9,7 @@ use std::sync::Mutex;
 extern "C" {
     fn cloak_touchid_prompt(reason_utf8: *const std::os::raw::c_char) -> std::os::raw::c_int;
     fn cloak_touchid_available() -> std::os::raw::c_int;
+    fn tcflush(fd: std::os::raw::c_int, queue: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -115,6 +116,12 @@ impl ApprovalGate {
         let _ = writeln!(tty_out, "  Action : {reason}");
         let _ = write!(tty_out, "  Choice : [a]llow once / [s]ession allow / [d]eny (default: d): ");
         let _ = tty_out.flush();
+        // Drop anything typed before the question appeared.
+        #[cfg(target_os = "macos")]
+        unsafe {
+            const TCIFLUSH: std::os::raw::c_int = 1;
+            tcflush(std::os::fd::AsRawFd::as_raw_fd(&tty_in), TCIFLUSH);
+        }
 
         let mut reader = BufReader::new(tty_in);
         let mut line = String::new();

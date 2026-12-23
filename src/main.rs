@@ -256,7 +256,7 @@ async fn run_cli(crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Result
                     let idx = keychain::load_index()?;
                     if idx.entries.is_empty() {
                         println!("No secrets stored in Cloak Keychain yet.");
-                        println!("Add one with: echo -n 'sk_...' | cloak secret set STRIPE_API_KEY");
+                        println!("Add one with: pbpaste | cloak secret set STRIPE_API_KEY");
                     } else {
                         println!("{:<28} {}", "SECRET KEY", "ALLOWED HOSTS");
                         println!("{}", "-".repeat(64));

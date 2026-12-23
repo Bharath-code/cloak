@@ -104,6 +104,28 @@ fn lock(path: &Path) {
     let _ = Command::new(SECURITY).arg("lock-keychain").arg(path).output();
 }
 
+/// v0.3.0 kept secrets in the login keychain, where a sandboxed agent can read them.
+fn purge_old_copy(key: &str) -> Result<()> {
+    if find(SECRET_SERVICE, key, None)?.is_none() {
+        return Ok(());
+    }
+    let _ = Command::new(SECURITY)
+        .args(["delete-generic-password", "-s", SECRET_SERVICE, "-a", key])
+        .output();
+    if find(SECRET_SERVICE, key, None)?.is_some() {
+        bail!("An old copy of {key} is still in your login keychain, where an agent can read it. Delete the 'cloak.secret' item in Keychain Access");
+    }
+    Ok(())
+}
+
+/// Move a v0.3.0 secret into Cloak's keychain, keeping only its exact hosts.
+fn migrate(key: &str, value: &str, hosts: &[String]) -> Result<()> {
+    let exact = hosts.iter().filter(|h| check_exact_host(h).is_ok()).cloned().collect();
+    set_secret(key, value, exact)?;
+    eprintln!("[cloak] moved {key} from your login keychain to Cloak's keychain");
+    Ok(())
+}
+
 pub fn load_index() -> Result<KeychainIndex> {
     let p = index_path()?;
     if !p.exists() {
@@ -151,6 +173,7 @@ pub fn set_secret(key: &str, value: &str, allowed_hosts: Vec<String>) -> Result<
 
     idx.entries.insert(key.to_string(), hosts.clone());
     save_index(&idx)?;
+    purge_old_copy(key)?;
     Ok(hosts)
 }
 
@@ -169,15 +192,28 @@ pub fn delete_secret(key: &str) -> Result<bool> {
     if left?.is_some() {
         bail!("Keychain did not delete {key}");
     }
+    purge_old_copy(key)?;
     save_index(&idx)?;
     Ok(true)
 }
 
 pub fn load_into_vault(vault: &mut SecretVault) -> Result<usize> {
-    let idx = load_index()?;
+    let mut idx = load_index()?;
     if idx.entries.is_empty() {
         return Ok(0);
     }
+    for (key, hosts) in &idx.entries {
+        if let Some(old) = find(SECRET_SERVICE, key, None)? {
+            let path = unlock()?;
+            let current = find(SECRET_SERVICE, key, Some(&path));
+            lock(&path);
+            match current? {
+                Some(_) => purge_old_copy(key)?,
+                None => migrate(key, &old, hosts)?,
+            }
+        }
+    }
+    idx = load_index()?;
     let path = unlock()?;
     let mut loaded = 0usize;
     for (key, hosts) in idx.entries {

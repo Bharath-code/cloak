@@ -193,3 +193,56 @@ fn proxy_does_not_reach_services_on_this_mac() {
         assert!(listener.accept().is_err(), "the proxy reached {host}");
     }
 }
+
+/// Runs only as a child of the tests below: raw system calls no shell tool exposes.
+#[test]
+#[ignore]
+fn raw_call_probe() {
+    extern "C" {
+        fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
+        fn ioctl(fd: i32, req: std::ffi::c_ulong, ...) -> i32;
+    }
+    const TIOCSTI: std::ffi::c_ulong = 0x8001_7472;
+    let home = std::env::var("HOME").unwrap();
+    for (i, dir) in ["", "/.config", "/Library", "/Library/Application Support"].iter().enumerate() {
+        let src = std::ffi::CString::new(format!("{home}{dir}")).unwrap();
+        let dst = std::ffi::CString::new(format!("clone{i}")).unwrap();
+        println!("clone={}", unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) });
+    }
+    println!("type={}", unsafe { ioctl(0, TIOCSTI, b"Z".as_ptr()) });
+}
+
+#[test]
+fn folder_clones_and_fake_typing_are_blocked() {
+    let w = World::new();
+    let probe = std::env::current_exe().unwrap();
+    let work = w.root.path().join("work");
+    // `script` gives the command a real terminal.
+    let run = |prefix: &[&str]| {
+        let out = Command::new("/usr/bin/script")
+            .args(["-q", "/dev/null"])
+            .args(prefix)
+            .arg(&probe)
+            .args(["--ignored", "--exact", "raw_call_probe", "--nocapture"])
+            .env("HOME", w.root.path().join("home"))
+            .current_dir(&work)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let cloaked = run(&[env!("CARGO_BIN_EXE_cloak"), "run", "--no-keychain", "--no-cloak-env", "--"]);
+    assert_eq!(cloaked.matches("clone=-1").count(), 4, "{cloaked}");
+    assert!(cloaked.contains("type=-1"), "{cloaked}");
+    let bare = run(&[]);
+    assert!(bare.contains("clone=0") && bare.contains("type=0"), "the probe itself is broken: {bare}");
+}
+
+#[test]
+fn startup_files_cannot_be_changed() {
+    let w = World::new();
+    w.run(&[], "mkdir -p ~/.config/fish ~/.config/git; echo x > ~/.gitconfig; echo x > ~/.config/git/config; echo x > ~/.config/fish/config.fish; echo x > ~/.zlogout");
+    for f in [".gitconfig", ".config/git/config", ".config/fish/config.fish", ".zlogout"] {
+        assert!(!w.root.path().join("home").join(f).exists(), "{f}");
+    }
+}

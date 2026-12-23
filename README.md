@@ -35,7 +35,7 @@ cloak verify-sse
 
 ## How it protects you (main branch, not in the v0.3.0 download)
 
-1. **Files.** `.env*` files at any depth, SSH and cloud credentials, shell history, and Cloak's own folder cannot be read, moved or linked. A shell startup file is sealed too if it contains a key Cloak has loaded. This is a list of blocked paths; other files stay readable.
+1. **Files.** `.env*` files at any depth, SSH and cloud credentials, shell history, and Cloak's own folder cannot be read, moved or linked. A shell startup file is sealed too if it contains a key Cloak has loaded. This is a list of blocked paths; other files stay readable. Common shell, git and agent settings files cannot be changed, but an agent can still edit other files you may run later, such as scripts and a project's git hooks.
 2. **Stored secrets.** They live in a separate keychain file that the sandboxed agent cannot open. This does not protect against programs running outside Cloak.
 3. **Network.** All direct connections are blocked, including DNS, databases, Docker and SSH. Web traffic goes through Cloak's proxy, which can still reach any website, but without your secrets. It refuses services running on your own Mac.
 4. **Destinations.** A real key is added only in its login header, over HTTPS, to an exact host you approved. A placeholder anywhere else is sent as is and is worthless.
