@@ -83,6 +83,23 @@ pub struct SealOptions {
     pub unix_sockets: Vec<PathBuf>,
 }
 
+/// Real locations behind every symlink at or below `path`, as in a dotfiles repo.
+fn link_targets(path: &Path, home: &Path, seen: &mut BTreeSet<PathBuf>) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if meta.is_symlink() {
+        // A link to the home folder or above would block everything, so it is skipped.
+        let Ok(real) = fs::canonicalize(path) else { return };
+        let real_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if !real_home.starts_with(&real) && seen.insert(real.clone()) {
+            link_targets(&real, home, seen);
+        }
+    } else if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            link_targets(&entry.path(), home, seen);
+        }
+    }
+}
+
 /// Shell startup files where someone exported one of `secrets` in plain text.
 pub fn shell_files_holding<'a>(secrets: impl Iterator<Item = &'a str>) -> Result<Vec<PathBuf>> {
     let secrets: Vec<&str> = secrets.filter(|s| s.len() >= 8).collect();
@@ -115,6 +132,12 @@ impl SeatbeltProfile {
         let mut frozen: Vec<PathBuf> = WRITE_PROTECTED_HOME.iter().map(|r| home.join(r)).collect();
         frozen.extend(std::env::current_exe());
         frozen.extend(opts.deny_write.iter().cloned());
+
+        for list in [&mut sealed, &mut frozen] {
+            let mut seen = BTreeSet::new();
+            list.iter().for_each(|p| link_targets(p, &home, &mut seen));
+            list.extend(seen);
+        }
 
         let mut sb = String::from("(version 1)\n(allow default)\n");
         sb.push_str(ENV_FILES);

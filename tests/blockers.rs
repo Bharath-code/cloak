@@ -246,3 +246,18 @@ fn startup_files_cannot_be_changed() {
         assert!(!w.root.path().join("home").join(f).exists(), "{f}");
     }
 }
+
+#[test]
+fn symlinked_dotfiles_are_protected_at_their_real_path() {
+    let w = World::new();
+    let home = w.root.path().join("home");
+    fs::create_dir_all(home.join("dotfiles/fish")).unwrap();
+    fs::write(home.join("dotfiles/key"), FAKE).unwrap();
+    fs::write(home.join("dotfiles/fish/config.fish"), "ok").unwrap();
+    std::os::unix::fs::symlink(home.join("dotfiles/key"), home.join(".ssh/linked")).unwrap();
+    fs::create_dir_all(home.join(".config/fish")).unwrap();
+    std::os::unix::fs::symlink(home.join("dotfiles/fish/config.fish"), home.join(".config/fish/config.fish")).unwrap();
+    w.assert_hidden("cat ~/dotfiles/key ~/.ssh/linked; mv ~/dotfiles ~/d; cat ~/d/key; echo ran");
+    w.run(&[], "echo bad > ~/dotfiles/fish/config.fish; mv ~/dotfiles/fish ~/f");
+    assert_eq!(fs::read_to_string(home.join("dotfiles/fish/config.fish")).unwrap(), "ok");
+}

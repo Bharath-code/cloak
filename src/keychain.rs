@@ -70,10 +70,31 @@ fn find(service: &str, account: &str, keychain: Option<&Path>) -> Result<Option<
     cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
     cmd.args(keychain);
     let out = cmd.output().context("Failed to read from macOS Keychain")?;
+    if !found(&out, account)? {
+        return Ok(None);
+    }
     let val = String::from_utf8_lossy(&out.stdout)
         .trim_end_matches(['\r', '\n'])
         .to_string();
-    Ok((out.status.success() && !val.is_empty()).then_some(val))
+    Ok((!val.is_empty()).then_some(val))
+}
+
+/// Only "not found" counts as absent. A locked or refused keychain is an error.
+fn found(out: &std::process::Output, account: &str) -> Result<bool> {
+    const NOT_FOUND: i32 = 44;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(NOT_FOUND) => Ok(false),
+        _ => bail!("Could not check {account} in your keychain: {}", String::from_utf8_lossy(&out.stderr).trim()),
+    }
+}
+
+fn has_old_copy(key: &str) -> Result<bool> {
+    let out = Command::new(SECURITY)
+        .args(["find-generic-password", "-s", SECRET_SERVICE, "-a", key])
+        .output()
+        .context("Failed to read from macOS Keychain")?;
+    found(&out, key)
 }
 
 /// Unlock Cloak's keychain, creating it on first use.
@@ -106,13 +127,13 @@ fn lock(path: &Path) {
 
 /// v0.3.0 kept secrets in the login keychain, where a sandboxed agent can read them.
 fn purge_old_copy(key: &str) -> Result<()> {
-    if find(SECRET_SERVICE, key, None)?.is_none() {
+    if !has_old_copy(key)? {
         return Ok(());
     }
     let _ = Command::new(SECURITY)
         .args(["delete-generic-password", "-s", SECRET_SERVICE, "-a", key])
         .output();
-    if find(SECRET_SERVICE, key, None)?.is_some() {
+    if has_old_copy(key)? {
         bail!("An old copy of {key} is still in your login keychain, where an agent can read it. Delete the 'cloak.secret' item in Keychain Access");
     }
     Ok(())
@@ -120,8 +141,11 @@ fn purge_old_copy(key: &str) -> Result<()> {
 
 /// Move a v0.3.0 secret into Cloak's keychain, keeping only its exact hosts.
 fn migrate(key: &str, value: &str, hosts: &[String]) -> Result<()> {
-    let exact = hosts.iter().filter(|h| check_exact_host(h).is_ok()).cloned().collect();
-    set_secret(key, value, exact)?;
+    let (exact, dropped): (Vec<_>, Vec<_>) = hosts.iter().cloned().partition(|h| check_exact_host(h).is_ok());
+    store(key, value, exact)?;
+    if !dropped.is_empty() {
+        eprintln!("[cloak] {key} is no longer allowed for {}: list exact hosts in your policy.toml", dropped.join(", "));
+    }
     eprintln!("[cloak] moved {key} from your login keychain to Cloak's keychain");
     Ok(())
 }
@@ -157,6 +181,11 @@ pub fn set_secret(key: &str, value: &str, allowed_hosts: Vec<String>) -> Result<
     } else {
         allowed_hosts
     };
+    store(key, value, hosts)
+}
+
+/// Save exactly these hosts. An empty list means the secret may not be sent anywhere.
+fn store(key: &str, value: &str, hosts: Vec<String>) -> Result<Vec<String>> {
     let (account, secret) = (quote(key)?, quote(value)?);
     let mut idx = load_index()?;
 
@@ -203,13 +232,16 @@ pub fn load_into_vault(vault: &mut SecretVault) -> Result<usize> {
         return Ok(0);
     }
     for (key, hosts) in &idx.entries {
-        if let Some(old) = find(SECRET_SERVICE, key, None)? {
+        if has_old_copy(key)? {
             let path = unlock()?;
             let current = find(SECRET_SERVICE, key, Some(&path));
             lock(&path);
             match current? {
                 Some(_) => purge_old_copy(key)?,
-                None => migrate(key, &old, hosts)?,
+                None => {
+                    let old = find(SECRET_SERVICE, key, None)?.with_context(|| format!("The old copy of {key} is empty"))?;
+                    migrate(key, &old, hosts)?
+                }
             }
         }
     }
