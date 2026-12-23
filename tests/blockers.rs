@@ -315,3 +315,30 @@ fn missing_folders_and_letter_case_give_no_way_in() {
     }
     assert_eq!(fs::read_to_string(home.join(".zlogin")).unwrap(), "ok");
 }
+
+#[test]
+fn folders_created_after_launch_cannot_be_cloned() {
+    let w = World::new();
+    let home = w.root.path().join("home");
+    fs::remove_dir_all(home.join(".config")).unwrap();
+    let probe = std::env::current_exe().unwrap();
+    let script = format!(
+        "echo up; while [ ! -e go ]; do sleep 0.1; done; '{}' --ignored --exact raw_call_probe --nocapture",
+        probe.display()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cloak"))
+        .args(["run", "--no-keychain", "--no-cloak-env", "--", "/bin/sh", "-c", &script])
+        .env("HOME", &home)
+        .current_dir(w.root.path().join("work"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0u8; 3];
+    child.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+    fs::create_dir_all(home.join(".config/gh")).unwrap();
+    fs::write(home.join(".config/gh/hosts.yml"), FAKE).unwrap();
+    fs::write(w.root.path().join("work/go"), "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("clone=-1").count(), 4, "{text}");
+}

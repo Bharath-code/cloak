@@ -222,7 +222,7 @@ impl SeatbeltProfile {
         }
         // A missing parent must stay missing, or a prepared folder or link could take its place.
         for p in parents {
-            let ops = if p.exists() { "file-write-unlink file-clone" } else { "file-write*" };
+            let ops = if p.exists() { "file-write-unlink file-clone" } else { "file-write* file-clone" };
             sb.push_str(&format!("(deny {ops} (literal {}))\n", quote(&p)?));
         }
         sb.push_str(NO_ESCAPE);
