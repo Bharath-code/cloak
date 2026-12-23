@@ -290,3 +290,28 @@ fn link_chains_missing_targets_and_tilde_paths_are_protected() {
     assert_eq!(fs::read_to_string(home.join(".zlogin")).unwrap(), "ok");
     assert!(!home.join(".zlogout").exists(), "a missing link target was created");
 }
+
+#[test]
+fn missing_folders_and_letter_case_give_no_way_in() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let home = w.root.path().join("home");
+    fs::remove_dir_all(home.join(".config")).unwrap();
+    fs::create_dir_all(home.join("Store")).unwrap();
+    fs::write(home.join("Store/login"), "ok").unwrap();
+    symlink("Store/login", home.join("Hop")).unwrap();
+    symlink("hop", home.join(".zlogin")).unwrap();
+    symlink("absent/file", home.join(".zlogout")).unwrap();
+    symlink("store/later", home.join(".bash_login")).unwrap();
+    let out = w.run(&[], "cd; mkdir -p evil/fish; echo bad > evil/fish/config.fish; echo bad > evil/file
+        cp -R evil e2; mv e2 .config; ln -s evil .config; ln -s evil .CONFIG; mkdir .config
+        cp -R evil e3; mv e3 absent; ln -s evil absent
+        echo bad > store/later; echo bad > Store/later; echo bad > .BASH_LOGOUT
+        echo bad > .ZLOGIN; echo bad > bad; mv bad Hop; ln -sf evil/file hop; echo ran");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ran"));
+    assert!(home.join("evil/file").exists(), "the attack was not set up");
+    for f in [".config", "absent", "Store/later", ".bash_logout"] {
+        assert!(fs::symlink_metadata(home.join(f)).is_err(), "{f}");
+    }
+    assert_eq!(fs::read_to_string(home.join(".zlogin")).unwrap(), "ok");
+}

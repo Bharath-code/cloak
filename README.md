@@ -51,6 +51,8 @@ header = "authorization"             # optional
 local_ports = [5432]                 # let the agent reach a local database
 ```
 
+Start a new agent once outside Cloak first: Cloak will not let it create a missing settings folder such as `~/.codex` or `~/.config`.
+
 `cloak run --no-sandbox` turns protection off and does not load stored secrets.
 
 **Known limits.** macOS lets an agent read the starting environment of your other running programs. Cloak hides its own and checks once at startup, warning you if another program holds one of your keys. There is no list of allowed websites, and no rules for request paths or methods yet. WebSockets are refused, so tools must fall back to normal HTTPS.

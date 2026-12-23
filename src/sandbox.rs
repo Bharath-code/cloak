@@ -120,7 +120,6 @@ fn follow(path: &Path) -> Result<Trail> {
                 _ => {}
             }
         }
-        // canonicalize restores the on-disk letter case, which Seatbelt compares exactly.
         return Ok(Trail { real: fs::canonicalize(&cur).unwrap_or(cur), links });
     }
 }
@@ -221,8 +220,10 @@ impl SeatbeltProfile {
         for p in [&sealed.real, &sealed.links, &frozen.real, &frozen.links].into_iter().flatten() {
             parents.extend(p.ancestors().skip(1).map(Path::to_path_buf));
         }
+        // A missing parent must stay missing, or a prepared folder or link could take its place.
         for p in parents {
-            sb.push_str(&format!("(deny file-write-unlink file-clone (literal {}))\n", quote(&p)?));
+            let ops = if p.exists() { "file-write-unlink file-clone" } else { "file-write*" };
+            sb.push_str(&format!("(deny {ops} (literal {}))\n", quote(&p)?));
         }
         sb.push_str(NO_ESCAPE);
 
