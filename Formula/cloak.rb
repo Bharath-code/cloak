@@ -2,7 +2,7 @@ class Cloak < Formula
   desc "Zero-secret local agent firewall, Touch ID gate, and Keychain proxy for AI coding agents"
   homepage "https://github.com/Bharath-code/cloak"
   url "https://github.com/Bharath-code/cloak/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  sha256 "de4a8d553c044f2e474aacab88b2975029428534192e3b85ef50cefcd5cb707c"
   license "MIT"
   head "https://github.com/Bharath-code/cloak.git", branch: "main"
 
