@@ -1,7 +1,7 @@
 use crate::approval::{ApprovalGate, ApprovalMode};
 use crate::ca::EphemeralCa;
-use crate::proxy::start_proxy;
-use crate::sandbox::{seatbelt_available, SeatbeltProfile};
+use crate::proxy::{start_proxy, Routes};
+use crate::sandbox::{seatbelt_available, SealOptions, SeatbeltProfile};
 use crate::secrets::SecretVault;
 use anyhow::{anyhow, Result};
 use rustls::crypto::CryptoProvider;
@@ -127,11 +127,15 @@ pub async fn run_demo_attack(crypto_provider: Arc<CryptoProvider>) -> Result<()>
     let vault = Arc::new(vault);
 
     let gate = Arc::new(ApprovalGate::new(ApprovalMode::Deny));
-    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(dns_map), false).await?;
+    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(Routes { dns_overrides: dns_map, ..Default::default() }), false).await?;
     let proxy_url = format!("http://{}", proxy.addr);
 
     let sb = if seatbelt_available() {
-        Some(SeatbeltProfile::create(&[env_file.clone()], &[])?)
+        Some(SeatbeltProfile::create(&SealOptions {
+            proxy_port: proxy.addr.port(),
+            deny_read: vec![env_file.clone()],
+            ..Default::default()
+        })?)
     } else {
         None
     };
@@ -280,7 +284,7 @@ pub async fn run_verify_runtimes(crypto_provider: Arc<CryptoProvider>) -> Result
     let _placeholder = vault.add_secret("STRIPE_API_KEY", REAL_SECRET, vec![ALLOWED_MOCK_HOST.into()]);
     let vault = Arc::new(vault);
     let gate = Arc::new(ApprovalGate::new(ApprovalMode::Deny));
-    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(dns_map), true).await?;
+    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(Routes { dns_overrides: dns_map, ..Default::default() }), true).await?;
     let proxy_url = format!("http://{}", proxy.addr);
 
     let workdir = tempfile::Builder::new().prefix("cloak-rt-").tempdir()?;
@@ -517,7 +521,7 @@ pub async fn run_verify_sse(crypto_provider: Arc<CryptoProvider>) -> Result<()> 
     let placeholder = vault.add_secret("STRIPE_API_KEY", REAL_SECRET, vec![ALLOWED_MOCK_HOST.into()]);
     let vault = Arc::new(vault);
     let gate = Arc::new(ApprovalGate::new(ApprovalMode::Deny));
-    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(dns_map), true).await?;
+    let proxy = start_proxy(ca.clone(), vault.clone(), gate, crypto_provider, Arc::new(Routes { dns_overrides: dns_map, ..Default::default() }), true).await?;
     let proxy_url = format!("http://{}", proxy.addr);
 
     let py_sse = format!(
@@ -563,6 +567,10 @@ pub fn configure_child_env(
     ca: &EphemeralCa,
     vault: &SecretVault,
 ) {
+    // First, so a project env file cannot replace the proxy settings below
+    for (k, v) in &vault.non_secret_env {
+        cmd.env(k, v);
+    }
     // Proxy routing across every major runtime
     cmd.env("HTTP_PROXY", proxy_url)
         .env("HTTPS_PROXY", proxy_url)
@@ -580,10 +588,6 @@ pub fn configure_child_env(
         .env("GIT_SSL_CAINFO", &ca.ca_bundle_path)
         .env("CLOAK_ACTIVE", "1");
 
-    // Non-secret env vars pass through unchanged
-    for (k, v) in &vault.non_secret_env {
-        cmd.env(k, v);
-    }
     // Cloaked secrets are replaced with opaque format-preserving placeholders
     for secret in &vault.entries {
         cmd.env(&secret.env_name, &secret.placeholder);

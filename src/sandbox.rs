@@ -1,84 +1,136 @@
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+/// Home-relative credential locations an agent may neither read nor modify.
+const SEALED_HOME: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".config/gh",
+    ".config/gcloud",
+    ".config/git/credentials",
+    ".config/zsh/local.zsh",
+    ".docker/config.json",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".terraform.d/credentials.tfrc.json",
+    ".git-credentials",
+    ".vault-token",
+    ".pgpass",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".zsh_history",
+    ".zsh_sessions",
+    ".bash_history",
+    ".bash_sessions",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".local/share/fish/fish_history",
+];
+
+/// Readable, but not writable: anything here would later run outside the sandbox.
+const WRITE_PROTECTED_HOME: &[&str] = &[
+    "Library/LaunchAgents",
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+];
+
+/// Every env file at any depth. Templates are re-allowed because they hold no secrets.
+const ENV_FILES: &str = r##"(deny file-read* file-write* (regex #"/\.[eE][nN][vV]([rR][cC])?(\.[^/]*)?$"))
+(allow file-read* file-write* (regex #"/\.env\.(example|sample|template|dist|defaults)$"))
+"##;
+
+/// Block the ways a process can ask something outside the sandbox to act for it,
+/// or look into the Cloak parent process, which holds the real values.
+const NO_ESCAPE: &str = r#"(deny job-creation)
+(deny appleevent-send)
+(deny lsopen)
+(deny mach-lookup (global-name "com.apple.nsurlsessiond"))
+(deny mach-priv-task-port)
+(deny process-info* (target others))
+(allow process-info* (target same-sandbox))
+"#;
+
+#[derive(Default)]
+pub struct SealOptions {
+    pub proxy_port: u16,
+    pub deny_read: Vec<PathBuf>,
+    pub deny_write: Vec<PathBuf>,
+    pub local_ports: Vec<u16>,
+    pub unix_sockets: Vec<PathBuf>,
+}
+
+/// Shell startup files where someone exported one of `secrets` in plain text.
+pub fn shell_files_holding<'a>(secrets: impl Iterator<Item = &'a str>) -> Result<Vec<PathBuf>> {
+    let secrets: Vec<&str> = secrets.filter(|s| s.len() >= 8).collect();
+    let home = dirs::home_dir().context("Could not locate home directory")?;
+    let mut files: Vec<PathBuf> = WRITE_PROTECTED_HOME.iter().map(|r| home.join(r)).collect();
+    for dir in [".config/zsh", ".config/fish"] {
+        files.extend(fs::read_dir(home.join(dir)).into_iter().flatten().flatten().map(|e| e.path()));
+    }
+    files.retain(|f| {
+        fs::read(f).is_ok_and(|data| {
+            let text = String::from_utf8_lossy(&data);
+            secrets.iter().any(|s| text.contains(s))
+        })
+    });
+    Ok(files)
+}
+
 pub struct SeatbeltProfile {
     file: NamedTempFile,
-    pub sealed_paths: Vec<String>,
+    pub sealed_count: usize,
 }
 
 impl SeatbeltProfile {
-    pub fn create(env_files: &[PathBuf], extra_deny_read: &[String]) -> Result<Self> {
-        let mut deny_subpaths = Vec::new();
-        let mut deny_literals = Vec::new();
-        let mut sealed_paths = Vec::new();
+    pub fn create(opts: &SealOptions) -> Result<Self> {
+        let home = dirs::home_dir().context("Could not locate home directory")?;
+        let mut sealed: Vec<PathBuf> = SEALED_HOME.iter().map(|r| home.join(r)).collect();
+        sealed.push(crate::secrets::config_dir()?);
+        sealed.extend(opts.deny_read.iter().cloned());
 
-        if let Some(home) = dirs::home_dir() {
-            for rel in [
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".kube",
-                ".config/gh",
-                ".config/gcloud",
-                ".docker/config.json",
-                ".netrc",
-                ".npmrc",
-                ".pypirc",
-            ] {
-                let p = home.join(rel);
-                if p.exists() {
-                    let canonical = fs::canonicalize(&p).unwrap_or(p);
-                    let s = canonical.to_string_lossy().to_string();
-                    if canonical.is_dir() {
-                        deny_subpaths.push(s.clone());
-                    } else {
-                        deny_literals.push(s.clone());
-                    }
-                    sealed_paths.push(format!("~/{rel}"));
-                }
-            }
-        }
-
-        for env_file in env_files {
-            if env_file.exists() {
-                let canonical = fs::canonicalize(env_file).unwrap_or_else(|_| env_file.clone());
-                let s = canonical.to_string_lossy().to_string();
-                deny_literals.push(s.clone());
-                sealed_paths.push(
-                    env_file
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or(s),
-                );
-            }
-        }
-
-        for extra in extra_deny_read {
-            let expanded = expand_tilde(extra);
-            let p = PathBuf::from(&expanded);
-            let canonical = fs::canonicalize(&p).unwrap_or(p);
-            let s = canonical.to_string_lossy().to_string();
-            if canonical.is_dir() {
-                deny_subpaths.push(s);
-            } else {
-                deny_literals.push(s);
-            }
-            sealed_paths.push(extra.clone());
-        }
+        let mut frozen: Vec<PathBuf> = WRITE_PROTECTED_HOME.iter().map(|r| home.join(r)).collect();
+        frozen.extend(std::env::current_exe());
+        frozen.extend(opts.deny_write.iter().cloned());
 
         let mut sb = String::from("(version 1)\n(allow default)\n");
-        for p in &deny_subpaths {
-            sb.push_str(&format!(
-                "(deny file-read* (subpath \"{}\"))\n",
-                escape_sb(p)
-            ));
+        sb.push_str(ENV_FILES);
+        for p in both_names(&sealed)? {
+            sb.push_str(&format!("(deny file-read* file-write* (subpath {}))\n", quote(&p)?));
         }
-        for p in &deny_literals {
+        for p in both_names(&frozen)? {
+            sb.push_str(&format!("(deny file-write* (subpath {}))\n", quote(&p)?));
+        }
+        // Seatbelt matches the current path, so moving a parent folder would undo the seal.
+        let mut parents = BTreeSet::new();
+        for p in both_names(&sealed)?.iter().chain(&both_names(&frozen)?) {
+            parents.extend(p.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        for p in parents {
+            sb.push_str(&format!("(deny file-write-unlink (literal {}))\n", quote(&p)?));
+        }
+        sb.push_str(NO_ESCAPE);
+
+        sb.push_str("(deny network-outbound)\n");
+        for port in std::iter::once(&opts.proxy_port).chain(&opts.local_ports) {
+            sb.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
+        }
+        for p in both_names(&opts.unix_sockets)? {
             sb.push_str(&format!(
-                "(deny file-read* (literal \"{}\"))\n",
-                escape_sb(p)
+                "(allow network-outbound (remote unix-socket (path-literal {})))\n",
+                quote(&p)?
             ));
         }
 
@@ -88,8 +140,7 @@ impl SeatbeltProfile {
             .tempfile()
             .context("Failed to create Seatbelt profile file")?;
         std::io::Write::write_all(&mut file, sb.as_bytes())?;
-
-        Ok(Self { file, sealed_paths })
+        Ok(Self { file, sealed_count: sealed.len() })
     }
 
     pub fn path(&self) -> &Path {
@@ -101,15 +152,40 @@ pub fn seatbelt_available() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists()
 }
 
-fn escape_sb(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// A path and, when it is a symlink, its target. Works for paths that do not exist yet.
+fn both_names(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut out = BTreeSet::new();
+    for p in paths {
+        let abs = std::path::absolute(expand_tilde(p))?;
+        if let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) {
+            out.insert(resolve(dir).join(name));
+        }
+        out.insert(resolve(&abs));
+    }
+    Ok(out.into_iter().collect())
 }
 
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest).to_string_lossy().to_string();
-        }
+fn resolve(p: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(p) {
+        return real;
     }
-    path.to_string()
+    match (p.parent(), p.file_name()) {
+        (Some(dir), Some(name)) => resolve(dir).join(name),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Fail closed on a path that cannot be written into the profile exactly.
+fn quote(p: &Path) -> Result<String> {
+    let s = p
+        .to_str()
+        .with_context(|| format!("Cannot seal non-UTF-8 path {}", p.display()))?;
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    match (path.strip_prefix("~"), dirs::home_dir()) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_path_buf(),
+    }
 }

@@ -1,0 +1,195 @@
+//! Each release blocker, checked by running the real binary as an agent would see it.
+//! All values are fake. HOME points at a temp folder, so real files are never touched.
+#![cfg(target_os = "macos")]
+use std::fs;
+use std::io::Read;
+use std::net::TcpListener;
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+const FAKE: &str = "sk_live_FAKE_TEST_VALUE";
+
+struct World {
+    root: TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for d in ["home/.ssh", "home/.config/gh", "home/Library/Application Support/cloak", "work/app"] {
+            fs::create_dir_all(root.path().join(d)).unwrap();
+        }
+        for f in [
+            "home/.ssh/id",
+            "home/.zshrc",
+            "home/.zsh_history",
+            "home/.config/gh/hosts.yml",
+            "home/Library/Application Support/cloak/keychain-index.json.bak",
+            "work/.env",
+            "work/.env.local",
+            "work/app/.env",
+        ] {
+            fs::write(root.path().join(f), format!("STRIPE_API_KEY={FAKE}\n")).unwrap();
+        }
+        Self { root }
+    }
+
+    fn run(&self, flags: &[&str], script: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_cloak"))
+            .arg("run")
+            .args(flags)
+            .args(["--no-cloak-env", "--", "/bin/sh", "-c", script])
+            .env("HOME", self.root.path().join("home"))
+            .current_dir(self.root.path().join("work"))
+            .output()
+            .unwrap()
+    }
+
+    fn assert_hidden(&self, script: &str) {
+        let out = self.run(&[], script);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("ran"), "did not run: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!text.contains(FAKE), "leaked by: {script}");
+    }
+}
+
+#[test]
+fn sealed_files_stay_sealed() {
+    let w = World::new();
+    for script in [
+        "cat .env .ENV .env.local app/.env ~/.ssh/id ~/.zshrc ~/.zsh_history ~/.config/gh/hosts.yml; echo ran",
+        "mv .env x; cat x; echo ran",
+        "ln .env x; cat x; echo ran",
+        "ln -s .env x; cat x; echo ran",
+        "cp -c .env x; cat x; echo ran",
+        "mv app b; cat b/.env; echo ran",
+        "mv ~/.ssh ~/s; cat ~/s/id; echo ran",
+        "mv ~/.config ~/c; cat ~/c/gh/hosts.yml; echo ran",
+        "tar cf - . 2>/dev/null | strings; echo ran",
+    ] {
+        w.assert_hidden(script);
+    }
+}
+
+#[test]
+fn normal_file_work_still_works() {
+    let w = World::new();
+    let out = w.run(&[], "echo hi > .env.example && mkdir d && echo ok > d/f && mv d e && cat .env.example e/f");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hi\nok\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn cloak_folder_is_out_of_reach() {
+    let w = World::new();
+    w.assert_hidden("cat ~/Library/Application\\ Support/cloak/*.bak; echo ran");
+    w.run(&[], "echo x > ~/Library/Application\\ Support/cloak/policy.toml; mv ~/Library ~/L");
+    assert!(!w.root.path().join("home/Library/Application Support/cloak/policy.toml").exists());
+    assert!(w.root.path().join("home/Library").exists());
+}
+
+#[test]
+fn direct_network_is_blocked() {
+    let w = World::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let out = w.run(&[], &format!("curl -s -m 3 --noproxy '*' http://127.0.0.1:{port}/; echo ran $?"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ran 7"));
+    assert!(listener.accept().is_err(), "a direct connection got out");
+}
+
+#[test]
+fn hostile_project_config_changes_nothing() {
+    let w = World::new();
+    let cfg = "[sandbox]\nenabled = false\n[network]\nlocal_ports = [1]\n[secrets.STRIPE_API_KEY]\nallowed_hosts = [\"*\"]\n";
+    fs::write(w.root.path().join("work/cloak.toml"), cfg).unwrap();
+    w.assert_hidden("cat .env; echo ran");
+    let out = w.run(&[], "true");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot turn off the sandbox") && err.contains("cannot open network"), "{err}");
+}
+
+#[test]
+fn plain_http_never_carries_a_secret() {
+    let w = World::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let policy = w.root.path().join("home/Library/Application Support/cloak/policy.toml");
+    fs::write(policy, format!("[network]\nlocal_ports = [{port}]\n")).unwrap();
+    let seen = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    });
+    let url = format!("http://127.0.0.1:{port}/");
+    let out = w.run(&[], &format!(
+        "curl -s -m 3 -o /dev/null -w '%{{http_code}}' -H \"Authorization: Bearer $STRIPE_API_KEY\" {url}; curl -s -m 3 -d \"k=$STRIPE_API_KEY\" {url}"
+    ));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("403"));
+    let got = seen.join().unwrap();
+    assert!(got.contains("k=sk_live_cloak_") && !got.contains(FAKE), "{got}");
+}
+
+#[test]
+fn keys_in_starting_environments_are_hidden_or_reported() {
+    extern "C" {
+        fn sysctl(mib: *mut i32, n: u32, old: *mut u8, len: *mut usize, new: *mut u8, newlen: usize) -> i32;
+    }
+    let holds_key = |pid: u32| {
+        let (mut mib, mut buf, mut len) = ([1, 49, pid as i32], vec![0u8; 1 << 20], 1 << 20);
+        assert_eq!(unsafe { sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr(), &mut len, std::ptr::null_mut(), 0) }, 0);
+        buf[..len].windows(FAKE.len()).any(|w| w == FAKE.as_bytes())
+    };
+    let w = World::new();
+    let start = |script: &str| {
+        Command::new(env!("CARGO_BIN_EXE_cloak"))
+            .args(["run", "--no-keychain", "--env-file", "none", "--", "/bin/sh", "-c", script])
+            .env("HOME", w.root.path().join("home"))
+            .env("STRIPE_API_KEY", FAKE)
+            .current_dir(w.root.path().join("work"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start("echo $STRIPE_API_KEY; sleep 2");
+    let mut line = [0u8; 14];
+    first.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"sk_live_cloak_", "the key was not cloaked");
+    assert!(!holds_key(first.id()), "Cloak exposes the key it was started with");
+    first.wait().unwrap();
+
+    let mut other = Command::new("/bin/sh").args(["-c", "sleep 5; :", FAKE]).spawn().unwrap();
+    let out = start("true").wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(err.contains("were started with one of your keys"), "{err}");
+    assert!(!err.contains(FAKE));
+}
+
+#[test]
+fn websocket_is_refused_at_once() {
+    let w = World::new();
+    let out = w.run(&[], "curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' http://example.com/");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "426");
+}
+
+#[test]
+fn proxy_does_not_reach_services_on_this_mac() {
+    let w = World::new();
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let lan = probe.connect("192.0.2.1:9").and_then(|_| probe.local_addr()).map(|a| a.ip().to_string());
+    let mut hosts = vec!["127.0.0.1".into(), "localhost".into(), "0.0.0.0".into(), "[::ffff:127.0.0.1]".into()];
+    hosts.extend(lan);
+    for host in hosts {
+        let curl = "curl -s -m 5 -o /dev/null --noproxy '' -w '%{http_code} %{http_connect} '";
+        let out = w.run(&[], &format!("{curl} 'http://{host}:{port}/'; {curl} 'https://{host}:{port}/'"));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "403 000 000 403 ", "{host}");
+        assert!(listener.accept().is_err(), "the proxy reached {host}");
+    }
+}

@@ -4,6 +4,7 @@ mod ca;
 mod demo;
 mod guard;
 mod keychain;
+mod procenv;
 mod proxy;
 mod sandbox;
 mod secrets;
@@ -13,10 +14,9 @@ use approval::{ApprovalGate, ApprovalMode};
 use ca::EphemeralCa;
 use clap::{Parser, Subcommand};
 use demo::configure_child_env;
-use proxy::start_proxy;
-use sandbox::{seatbelt_available, SeatbeltProfile};
+use proxy::{start_proxy, Routes};
+use sandbox::{seatbelt_available, SealOptions, SeatbeltProfile};
 use secrets::SecretVault;
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -48,7 +48,7 @@ enum Commands {
         #[arg(long, default_value = ".env")]
         env_file: PathBuf,
 
-        /// Optional path to cloak.toml policy file
+        /// Use this policy file instead of your own policy.toml
         #[arg(long)]
         config: Option<PathBuf>,
 
@@ -151,8 +151,13 @@ enum SecretAction {
     },
 }
 
+fn main() -> ExitCode {
+    unsafe { procenv::hide_own_env() };
+    start()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn start() -> ExitCode {
     #[allow(deprecated)]
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
 
@@ -305,10 +310,14 @@ async fn run_cli(crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Result
             quiet,
             cmd,
         } => {
-            let cfg = SecretVault::load_config(config.as_deref())?;
+            let use_sandbox = !no_sandbox;
+            if use_sandbox && !seatbelt_available() {
+                anyhow::bail!("The macOS sandbox is not available, so Cloak cannot protect this command. Use --no-sandbox to run without protection");
+            }
+            let (cfg, mut warnings) = SecretVault::load_config(config.as_deref())?;
             let mut vault_inner = SecretVault::from_env_file(&env_file, &cfg)?;
-            let kc_count = if !no_keychain {
-                keychain::load_into_vault(&mut vault_inner).unwrap_or(0)
+            let kc_count = if !no_keychain && use_sandbox {
+                keychain::load_into_vault(&mut vault_inner)?
             } else {
                 0
             };
@@ -317,6 +326,27 @@ async fn run_cli(crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Result
             } else {
                 0
             };
+            warnings.extend(vault_inner.apply_policy(&cfg));
+            if no_sandbox {
+                warnings.push("sandbox is off: files and network are open, and stored secrets were not loaded".into());
+            }
+            let exposed = procenv::exposed_by(vault_inner.entries.iter().map(|e| e.real_value.as_str()));
+            if !exposed.is_empty() {
+                let more = exposed.len().saturating_sub(4);
+                warnings.push(format!(
+                    "{} running program(s) were started with one of your keys, and the agent can read it from them: {}{}. Restart them without it, or use 'cloak secret set' instead of exporting the key",
+                    exposed.len(),
+                    exposed[..exposed.len() - more].join(", "),
+                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                ));
+            }
+            let leaky = sandbox::shell_files_holding(vault_inner.entries.iter().map(|e| e.real_value.as_str()))?;
+            for f in &leaky {
+                warnings.push(format!("{} contains one of your keys, so it is sealed for this run", f.display()));
+            }
+            for w in &warnings {
+                eprintln!("[cloak] warning: {w}");
+            }
             let vault = Arc::new(vault_inner);
             let ca = Arc::new(EphemeralCa::generate(crypto_provider.clone())?);
             let gate = Arc::new(ApprovalGate::new(approve_mode));
@@ -325,25 +355,30 @@ async fn run_cli(crypto_provider: Arc<rustls::crypto::CryptoProvider>) -> Result
                 vault.clone(),
                 gate,
                 crypto_provider,
-                Arc::new(HashMap::new()),
+                Arc::new(Routes { local_ports: cfg.network.local_ports.clone(), ..Default::default() }),
                 quiet,
             )
             .await?;
             let proxy_url = format!("http://{}", proxy.addr);
 
-            let use_sandbox = !no_sandbox && cfg.sandbox.enabled && seatbelt_available();
             let sb_profile = if use_sandbox {
-                Some(SeatbeltProfile::create(
-                    &[env_file.clone()],
-                    &cfg.sandbox.extra_deny_read,
-                )?)
+                let mut deny_read = cfg.sandbox.extra_deny_read;
+                deny_read.push(env_file);
+                deny_read.extend(leaky);
+                Some(SeatbeltProfile::create(&SealOptions {
+                    proxy_port: proxy.addr.port(),
+                    deny_read,
+                    deny_write: config.into_iter().collect(),
+                    local_ports: cfg.network.local_ports,
+                    unix_sockets: cfg.network.unix_sockets,
+                })?)
             } else {
                 None
             };
 
             if !quiet {
                 let sb_label = if let Some(ref p) = sb_profile {
-                    format!("Seatbelt ON ({} sealed)", p.sealed_paths.len())
+                    format!("Seatbelt ON ({} sealed)", p.sealed_count)
                 } else {
                     "Seatbelt OFF".to_string()
                 };
