@@ -1,6 +1,10 @@
 # Cloak v0.3 — Zero-Secret Local Agent Firewall & Touch ID Gate
 
-Run any local coding agent (Claude Code, Codex CLI, Gemini CLI, OpenCode) at full speed on macOS while real secrets stay locked in Keychain outside agent memory, responses stream in real time, and risky actions require one Touch ID tap.
+> [!WARNING]
+> **Experimental. Do not use Cloak v0.3.0 with real credentials.**
+> It does not reliably isolate secrets from a malicious or hijacked agent. File sealing, Keychain storage, network rules, project policy and host allowlists all have known gaps. Fixes are in progress.
+
+Run any local coding agent (Claude Code, Codex CLI, Gemini CLI, OpenCode) on macOS with placeholder credentials, a local credential proxy and a Touch ID approval gate. This is an early prototype.
 
 ## Commands
 
