@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
 /// Home-relative credential locations an agent may neither read nor modify.
@@ -83,20 +83,88 @@ pub struct SealOptions {
     pub unix_sockets: Vec<PathBuf>,
 }
 
-/// Real locations behind every symlink at or below `path`, as in a dotfiles repo.
-fn link_targets(path: &Path, home: &Path, seen: &mut BTreeSet<PathBuf>) {
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
-    if meta.is_symlink() {
-        // A link to the home folder or above would block everything, so it is skipped.
-        let Ok(real) = fs::canonicalize(path) else { return };
-        let real_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        if !real_home.starts_with(&real) && seen.insert(real.clone()) {
-            link_targets(&real, home, seen);
+/// The real location of a path, plus every symlink crossed on the way there.
+struct Trail {
+    real: PathBuf,
+    links: Vec<PathBuf>,
+}
+
+/// Follow a path one step at a time. Targets that do not exist yet still resolve.
+fn follow(path: &Path) -> Result<Trail> {
+    const MAX_LINKS: usize = 64;
+    let mut rest = std::path::absolute(expand_tilde(path))?;
+    let mut links = Vec::new();
+    'restart: loop {
+        let mut cur = PathBuf::from("/");
+        let mut parts = rest.components();
+        while let Some(part) = parts.next() {
+            match part {
+                Component::ParentDir => {
+                    cur.pop();
+                }
+                Component::Normal(name) => {
+                    let next = cur.join(name);
+                    if !fs::symlink_metadata(&next).is_ok_and(|m| m.is_symlink()) {
+                        cur = next;
+                        continue;
+                    }
+                    if links.len() == MAX_LINKS {
+                        bail!("Too many symlinks in {}", path.display());
+                    }
+                    let target = fs::read_link(&next)
+                        .with_context(|| format!("Cannot read the link {}", next.display()))?;
+                    rest = cur.join(target).join(parts.as_path());
+                    links.push(next);
+                    continue 'restart;
+                }
+                _ => {}
+            }
         }
-    } else if meta.is_dir() {
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            link_targets(&entry.path(), home, seen);
+        // canonicalize restores the on-disk letter case, which Seatbelt compares exactly.
+        return Ok(Trail { real: fs::canonicalize(&cur).unwrap_or(cur), links });
+    }
+}
+
+/// Everything that must be protected so a set of paths cannot be reached or re-pointed.
+#[derive(Default)]
+struct Guarded {
+    real: BTreeSet<PathBuf>,
+    links: BTreeSet<PathBuf>,
+}
+
+impl Guarded {
+    fn collect(paths: &[PathBuf], home: &Path) -> Result<Self> {
+        let home = follow(home)?.real;
+        let mut out = Self::default();
+        for p in paths {
+            let trail = follow(p)?;
+            out.links.extend(trail.links);
+            if out.real.insert(trail.real.clone()) {
+                out.links_inside(&trail.real, &home)?;
+            }
         }
+        Ok(out)
+    }
+
+    fn links_inside(&mut self, dir: &Path, home: &Path) -> Result<()> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                self.links_inside(&path, home)?;
+            } else if kind.is_symlink() {
+                let trail = follow(&path)?;
+                self.links.extend(trail.links);
+                // A link to the home folder or above would block everything, so only the link is kept.
+                if !home.starts_with(&trail.real) && self.real.insert(trail.real.clone()) {
+                    self.links_inside(&trail.real, home)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -133,23 +201,24 @@ impl SeatbeltProfile {
         frozen.extend(std::env::current_exe());
         frozen.extend(opts.deny_write.iter().cloned());
 
-        for list in [&mut sealed, &mut frozen] {
-            let mut seen = BTreeSet::new();
-            list.iter().for_each(|p| link_targets(p, &home, &mut seen));
-            list.extend(seen);
-        }
+        let sealed_count = sealed.len();
+        let sealed = Guarded::collect(&sealed, &home)?;
+        let frozen = Guarded::collect(&frozen, &home)?;
 
         let mut sb = String::from("(version 1)\n(allow default)\n");
         sb.push_str(ENV_FILES);
-        for p in both_names(&sealed)? {
-            sb.push_str(&format!("(deny file-read* file-write* (subpath {}))\n", quote(&p)?));
+        for p in &sealed.real {
+            sb.push_str(&format!("(deny file-read* file-write* (subpath {}))\n", quote(p)?));
         }
-        for p in both_names(&frozen)? {
-            sb.push_str(&format!("(deny file-write* (subpath {}))\n", quote(&p)?));
+        for p in &frozen.real {
+            sb.push_str(&format!("(deny file-write* (subpath {}))\n", quote(p)?));
+        }
+        for p in sealed.links.iter().chain(&frozen.links) {
+            sb.push_str(&format!("(deny file-write* (literal {}))\n", quote(p)?));
         }
         // Seatbelt matches the current path, so moving or cloning a parent folder would undo the seal.
         let mut parents = BTreeSet::new();
-        for p in both_names(&sealed)?.iter().chain(&both_names(&frozen)?) {
+        for p in [&sealed.real, &sealed.links, &frozen.real, &frozen.links].into_iter().flatten() {
             parents.extend(p.ancestors().skip(1).map(Path::to_path_buf));
         }
         for p in parents {
@@ -161,10 +230,10 @@ impl SeatbeltProfile {
         for port in std::iter::once(&opts.proxy_port).chain(&opts.local_ports) {
             sb.push_str(&format!("(allow network-outbound (remote ip \"localhost:{port}\"))\n"));
         }
-        for p in both_names(&opts.unix_sockets)? {
+        for p in &opts.unix_sockets {
             sb.push_str(&format!(
                 "(allow network-outbound (remote unix-socket (path-literal {})))\n",
-                quote(&p)?
+                quote(&follow(p)?.real)?
             ));
         }
 
@@ -174,7 +243,7 @@ impl SeatbeltProfile {
             .tempfile()
             .context("Failed to create Seatbelt profile file")?;
         std::io::Write::write_all(&mut file, sb.as_bytes())?;
-        Ok(Self { file, sealed_count: sealed.len() })
+        Ok(Self { file, sealed_count })
     }
 
     pub fn path(&self) -> &Path {
@@ -184,29 +253,6 @@ impl SeatbeltProfile {
 
 pub fn seatbelt_available() -> bool {
     cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists()
-}
-
-/// A path and, when it is a symlink, its target. Works for paths that do not exist yet.
-fn both_names(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut out = BTreeSet::new();
-    for p in paths {
-        let abs = std::path::absolute(expand_tilde(p))?;
-        if let (Some(dir), Some(name)) = (abs.parent(), abs.file_name()) {
-            out.insert(resolve(dir).join(name));
-        }
-        out.insert(resolve(&abs));
-    }
-    Ok(out.into_iter().collect())
-}
-
-fn resolve(p: &Path) -> PathBuf {
-    if let Ok(real) = fs::canonicalize(p) {
-        return real;
-    }
-    match (p.parent(), p.file_name()) {
-        (Some(dir), Some(name)) => resolve(dir).join(name),
-        _ => p.to_path_buf(),
-    }
 }
 
 /// Fail closed on a path that cannot be written into the profile exactly.

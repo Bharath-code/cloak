@@ -261,3 +261,32 @@ fn symlinked_dotfiles_are_protected_at_their_real_path() {
     w.run(&[], "echo bad > ~/dotfiles/fish/config.fish; mv ~/dotfiles/fish ~/f");
     assert_eq!(fs::read_to_string(home.join("dotfiles/fish/config.fish")).unwrap(), "ok");
 }
+
+#[test]
+fn link_chains_missing_targets_and_tilde_paths_are_protected() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let home = w.root.path().join("home");
+    fs::create_dir_all(home.join("store/real/deep")).unwrap();
+    fs::create_dir_all(home.join("mine")).unwrap();
+    fs::write(home.join("store/real/deep/zlogin"), "ok").unwrap();
+    fs::write(home.join("store/tilde"), FAKE).unwrap();
+    symlink("real", home.join("store/dir")).unwrap();
+    symlink("store/dir/deep/zlogin", home.join("hop")).unwrap();
+    symlink("hop", home.join(".zlogin")).unwrap();
+    symlink("store/later", home.join(".zlogout")).unwrap();
+    symlink("../store/tilde", home.join("mine/link")).unwrap();
+    fs::write(
+        home.join("Library/Application Support/cloak/policy.toml"),
+        "[sandbox]\nextra_deny_read = [\"~/mine\"]\n",
+    )
+    .unwrap();
+
+    w.assert_hidden("cat ~/store/tilde ~/mine/link; echo ran");
+    let out = w.run(&[], "cd; echo bad > evil; mkdir -p other/deep; echo bad > other/deep/zlogin
+        echo bad > .zlogin; ln -sf evil hop; mv evil hop; ln -sfh ../other store/dir; mv store/dir gone; mv store/real gone
+        echo bad > .zlogout; echo bad > store/later; echo ran");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ran"));
+    assert_eq!(fs::read_to_string(home.join(".zlogin")).unwrap(), "ok");
+    assert!(!home.join(".zlogout").exists(), "a missing link target was created");
+}
