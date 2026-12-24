@@ -1,12 +1,12 @@
 use crate::approval::{ApprovalGate, ApprovalOutcome};
 use crate::ca::EphemeralCa;
-use crate::secrets::SecretVault;
+use crate::secrets::{Denied, SecretVault};
 use anyhow::{anyhow, Context, Result};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -88,7 +88,7 @@ pub async fn start_proxy(
     vault: Arc<SecretVault>,
     gate: Arc<ApprovalGate>,
     crypto_provider: Arc<CryptoProvider>,
-    local_dns_overrides: Arc<HashMap<String, String>>,
+    routes: Arc<Routes>,
     quiet: bool,
 ) -> Result<ProxyHandle> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -96,10 +96,11 @@ pub async fn start_proxy(
         .context("Failed to bind local Cloak proxy")?;
     let addr = listener.local_addr()?;
 
-    // Build upstream TLS client config trusting both standard webpki roots AND our ephemeral CA
-    // (the latter allows testing against local mock HTTPS APIs signed by the same CA).
     let mut root_store = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let _ = root_store.add(ca.ca_der.clone());
+    // Only the built-in demos override DNS, and only they use servers signed by this CA.
+    if !routes.dns_overrides.is_empty() {
+        root_store.add(ca.ca_der.clone())?;
+    }
     let mut client_cfg = ClientConfig::builder_with_provider(crypto_provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
@@ -122,9 +123,9 @@ pub async fn start_proxy(
                         let gate = gate.clone();
                         let connector = tls_connector.clone();
                         let audit = audit_bg.clone();
-                        let dns = local_dns_overrides.clone();
+                        let routes = routes.clone();
                         tokio::spawn(async move {
-                            if let Err(err) = handle_client(stream, ca, vault, gate, connector, audit, dns, quiet).await {
+                            if let Err(err) = handle_client(stream, ca, vault, gate, connector, audit, routes, quiet).await {
                                 if !quiet {
                                     eprintln!("\x1b[33m[cloak proxy debug]\x1b[0m {err:#}");
                                 }
@@ -143,6 +144,50 @@ pub async fn start_proxy(
     })
 }
 
+/// Where the proxy may connect. The proxy runs outside the sandbox, so without these checks an
+/// agent could use it to reach services on this Mac that the sandbox blocks directly.
+#[derive(Default)]
+pub struct Routes {
+    pub dns_overrides: HashMap<String, String>,
+    pub local_ports: Vec<u16>,
+}
+
+impl Routes {
+    /// Resolve once and return only checked addresses, so a second lookup cannot change the answer.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Some(ip) = self.dns_overrides.get(&host.to_ascii_lowercase()) {
+            return Ok(tokio::net::lookup_host((ip.as_str(), port)).await?.collect());
+        }
+        let addrs: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+        if !self.local_ports.contains(&port) && addrs.iter().any(|a| is_this_machine(a.ip())) {
+            return Err(anyhow!("{host}:{port} is on this Mac. Add the port to local_ports in your policy.toml to allow it"));
+        }
+        Ok(addrs)
+    }
+}
+
+fn is_this_machine(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    // Only an address owned by this machine can be bound, which also covers its LAN address.
+    ip.is_loopback() || ip.is_unspecified() || link_local || std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+async fn resolve_or_refuse(client: &mut TcpStream, routes: &Routes, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    match routes.resolve(host, port).await {
+        Ok(addrs) => Ok(addrs),
+        Err(err) => {
+            let msg = format!("cloak: {err:#}\n");
+            let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+            client.write_all((head + &msg).as_bytes()).await?;
+            Err(err)
+        }
+    }
+}
+
 async fn handle_client(
     mut client: TcpStream,
     ca: Arc<EphemeralCa>,
@@ -150,7 +195,7 @@ async fn handle_client(
     gate: Arc<ApprovalGate>,
     connector: TlsConnector,
     audit: Arc<AuditLog>,
-    local_dns_overrides: Arc<HashMap<String, String>>,
+    routes: Arc<Routes>,
     quiet: bool,
 ) -> Result<()> {
     let head = read_http_head(&mut client).await?;
@@ -173,6 +218,7 @@ async fn handle_client(
         }
         let target = parts[1];
         let (host, port) = split_host_port(target, 443);
+        let addrs = resolve_or_refuse(&mut client, &routes, &host, port).await?;
 
         client
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -189,18 +235,14 @@ async fn handle_client(
         }
 
         let Some((modified_req, had_injection)) =
-            process_outbound_request(&req_bytes, &host, &vault, &gate, &audit, &mut tls_client, quiet)
+            process_outbound_request(&req_bytes, &host, true, &vault, &gate, &audit, &mut tls_client, quiet)
                 .await?
         else {
             let _ = tls_client.shutdown().await;
             return Ok(());
         };
 
-        let connect_host = local_dns_overrides
-            .get(&host.to_ascii_lowercase())
-            .map(|s| s.as_str())
-            .unwrap_or(host.as_str());
-        let upstream_tcp = TcpStream::connect((connect_host, port)).await?;
+        let upstream_tcp = TcpStream::connect(&addrs[..]).await?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("Invalid TLS server name: {host}"))?;
         let mut upstream_tls = connector.connect(server_name, upstream_tcp).await?;
@@ -222,19 +264,16 @@ async fn handle_client(
         // Plain HTTP proxy request (e.g. GET http://127.0.0.1:8080/path HTTP/1.1)
         let full_req = finish_reading_request(&mut client, head).await?;
         let (host, port, rewritten_req) = parse_plain_proxy_request(&full_req)?;
+        let addrs = resolve_or_refuse(&mut client, &routes, &host, port).await?;
 
         let Some((modified_req, had_injection)) =
-            process_outbound_request(&rewritten_req, &host, &vault, &gate, &audit, &mut client, quiet)
+            process_outbound_request(&rewritten_req, &host, false, &vault, &gate, &audit, &mut client, quiet)
                 .await?
         else {
             return Ok(());
         };
 
-        let connect_host = local_dns_overrides
-            .get(&host.to_ascii_lowercase())
-            .map(|s| s.as_str())
-            .unwrap_or(host.as_str());
-        let mut upstream = TcpStream::connect((connect_host, port)).await?;
+        let mut upstream = TcpStream::connect(&addrs[..]).await?;
         upstream.write_all(&modified_req).await?;
         upstream.flush().await?;
 
@@ -254,45 +293,39 @@ async fn handle_client(
 }
 
 async fn inject_with_gate(
-    bytes: &[u8],
+    head: &[u8],
     host: &str,
+    https: bool,
     vault: &SecretVault,
     gate: &Arc<ApprovalGate>,
-) -> std::result::Result<(Vec<u8>, Vec<String>), (String, Vec<String>)> {
+) -> std::result::Result<(Vec<u8>, Vec<String>), Denied> {
     let mut one_time_allowed: Vec<String> = Vec::new();
     loop {
-        let res = vault.inject_for_host_with(bytes, host, |secret_name, h| {
-            gate.is_session_allowed(secret_name, h) || one_time_allowed.iter().any(|s| s == secret_name)
-        });
-        match res {
+        let denied = match vault.inject_head(head, host, https, |name, h| {
+            gate.is_session_allowed(name, h) || one_time_allowed.iter().any(|s| s == name)
+        }) {
             Ok(ok) => return Ok(ok),
-            Err((secret, allowed)) => {
-                let gate_clone = gate.clone();
-                let secret_clone = secret.clone();
-                let host_clone = host.to_string();
-                let reason = format!("Allow sending secret {secret} to unapproved host {host}?");
-                let outcome = tokio::task::spawn_blocking(move || {
-                    gate_clone.request_approval(&secret_clone, &host_clone, &reason)
-                })
-                .await
-                .unwrap_or(ApprovalOutcome::Denied);
-
-                match outcome {
-                    ApprovalOutcome::ApprovedSession => continue,
-                    ApprovalOutcome::ApprovedOnce => {
-                        one_time_allowed.push(secret);
-                        continue;
-                    }
-                    ApprovalOutcome::Denied => return Err((secret, allowed)),
-                }
-            }
+            Err(d) if !d.approvable => return Err(d),
+            Err(d) => d,
+        };
+        let gate = gate.clone();
+        let (secret, target) = (denied.secret.clone(), host.to_ascii_lowercase());
+        let reason = format!("Allow sending secret {secret} to unapproved host {target}?");
+        let outcome = tokio::task::spawn_blocking(move || gate.request_approval(&secret, &target, &reason))
+            .await
+            .unwrap_or(ApprovalOutcome::Denied);
+        match outcome {
+            ApprovalOutcome::Denied => return Err(denied),
+            _ => one_time_allowed.push(denied.secret),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_outbound_request<S: AsyncWrite + Unpin>(
     raw_req: &[u8],
     host: &str,
+    https: bool,
     vault: &SecretVault,
     gate: &Arc<ApprovalGate>,
     audit: &AuditLog,
@@ -300,60 +333,48 @@ async fn process_outbound_request<S: AsyncWrite + Unpin>(
     quiet: bool,
 ) -> Result<Option<(Vec<u8>, bool)>> {
     let header_end = find_header_end(raw_req).unwrap_or(raw_req.len());
-    let req_head = &raw_req[..header_end];
-    let req_body = &raw_req[header_end..];
+    let (head, body) = raw_req.split_at(header_end);
 
-    let (new_head, mut injected_names) = match inject_with_gate(req_head, host, vault, gate).await {
-        Ok(res) => res,
-        Err((secret, allowed)) => {
-            audit.record(
-                AuditEventKind::BlockedExfiltration {
-                    secret: secret.clone(),
-                    host: host.to_string(),
-                    allowed: allowed.clone(),
-                },
-                quiet,
-            );
-            send_blocked_403(client_stream, &secret, host, &allowed).await?;
-            return Ok(None);
-        }
-    };
-
-    let (new_body, body_injected) = match inject_with_gate(req_body, host, vault, gate).await {
-        Ok(res) => res,
-        Err((secret, allowed)) => {
-            audit.record(
-                AuditEventKind::BlockedExfiltration {
-                    secret: secret.clone(),
-                    host: host.to_string(),
-                    allowed: allowed.clone(),
-                },
-                quiet,
-            );
-            send_blocked_403(client_stream, &secret, host, &allowed).await?;
-            return Ok(None);
-        }
-    };
-
-    for name in body_injected {
-        if !injected_names.contains(&name) {
-            injected_names.push(name);
-        }
+    // ponytail: no WebSocket relay, because frames cannot be scrubbed. Clients fall back to HTTPS.
+    if wants_upgrade(head) {
+        client_stream
+            .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        client_stream.flush().await?;
+        return Ok(None);
     }
+
+    let (new_head, injected_names) = match inject_with_gate(head, host, https, vault, gate).await {
+        Ok(res) => res,
+        Err(denied) => {
+            send_blocked_403(client_stream, host, &denied).await?;
+            audit.record(
+                AuditEventKind::BlockedExfiltration {
+                    secret: denied.secret,
+                    host: host.to_string(),
+                    allowed: denied.allowed_hosts,
+                },
+                quiet,
+            );
+            return Ok(None);
+        }
+    };
+
     let had_injection = !injected_names.is_empty();
-    for name in injected_names {
-        audit.record(
-            AuditEventKind::Injected {
-                secret: name,
-                host: host.to_string(),
-            },
-            quiet,
-        );
+    for secret in injected_names {
+        audit.record(AuditEventKind::Injected { secret, host: host.to_string() }, quiet);
     }
+    let mut out = rewrite_header_for_upstream(&new_head, body.len());
+    out.extend_from_slice(body);
+    Ok(Some((out, had_injection)))
+}
 
-    let mut final_head = rewrite_header_for_upstream(&new_head, new_body.len());
-    final_head.extend_from_slice(&new_body);
-    Ok(Some((final_head, had_injection)))
+fn wants_upgrade(head: &[u8]) -> bool {
+    String::from_utf8_lossy(head).lines().any(|l| {
+        l.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+        })
+    })
 }
 
 /// Forward upstream HTTP responses with true zero-buffer streaming for SSE / chunked / non-secret
@@ -547,18 +568,17 @@ fn is_streaming_response(head: &[u8]) -> bool {
 
 async fn send_blocked_403<S: AsyncWrite + Unpin>(
     stream: &mut S,
-    secret: &str,
     host: &str,
-    allowed: &[String],
+    denied: &Denied,
 ) -> Result<()> {
     let body = serde_json::json!({
         "error": "cloak_policy_denied",
-        "blocked_secret": secret,
+        "blocked_secret": denied.secret,
         "target_host": host,
-        "allowed_hosts": allowed,
+        "allowed_hosts": denied.allowed_hosts,
         "message": format!(
-            "Cloak blocked outbound request to '{host}' because it contained secret '{secret}', which is restricted to {:?}.",
-            allowed
+            "Cloak did not send {} to '{host}' because {}. Retrying will not help.",
+            denied.secret, denied.reason
         )
     })
     .to_string();
